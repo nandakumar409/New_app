@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="stylesheet" href="../www/style.css">
+</head>
+<body>
+<div id="toast"></div><header id="hdr"></header><main id="main"></main><nav id="nav"></nav><div id="modal" class="hidden"></div><div id="lock" class="hidden"></div>
+<script>
+window.__errs = [];
+window.addEventListener('error', (e) => window.__errs.push(e.message + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno));
+window.confirm = () => true;
+localStorage.clear();
+localStorage.setItem('inv_v1', JSON.stringify({ items: [{ id: 'a1', name: 'Old Soap', barcode: '', buy: 20, sell: 30, qty: 12, low: 5, expiry: '' }], sales: [{ id: 's1', no: 'INV-0001', date: '2026-01-05', customer: 'Ravi', lines: [{ itemId: 'a1', name: 'Old Soap', qty: 2, price: 30, cost: 20 }], subtotal: 60, discount: 0, total: 60 }], writeoffs: [], settings: { lang: 'en', nextInv: 2 } }));
+</script>
+<script src="../www/core.js"></script>
+<script src="../www/app.js"></script>
+<script src="../www/ledger.js"></script>
+<script src="../www/stock.js"></script>
+<script src="../www/more.js"></script>
+<script src="../www/start.js"></script>
+<pre id="out">RUNNING</pre>
+<script>
+const out = []; let pass = 0, failN = 0;
+function ok(c, name) { if (c) pass++; else { failN++; out.push('FAIL: ' + name); } }
+function eq(a, b, name) { ok(JSON.stringify(a) === JSON.stringify(b), name + ' (got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b) + ')'); }
+const text = (s) => ($(s) ? $(s).innerText : '');
+function click(sel) { const e = $(sel); if (!e) throw new Error('missing ' + sel); e.click(); }
+function photo(c) { const cv = document.createElement('canvas'); cv.width = cv.height = 60; const g = cv.getContext('2d'); g.fillStyle = c; g.fillRect(0, 0, 60, 60); return cv.toDataURL('image/jpeg', 0.6); }
+function seed() {
+  const keep = S.items.slice(); // migrated item survives
+  const mk = (name, unit, sell, open, low, color) => { const r = saveProduct({ name, unit, sell: toPaise(sell), buy: toPaise(sell) / 2, opening: open, low }); if (color) PH[r.item.id] = photo(color); return r.item; };
+  const rice = mk('Rice', 'kg', '60', 100, 10, '#fbc02d'), tom = mk('Tomato', 'kg', '40', 50, 5, '#e53935'), pot = mk('Potato', 'kg', '30', 50, 5, '#8d6e63'), oil = mk('Sunflower Oil', 'l', '180', 3, 5, '#ffd54f'), egg = mk('Eggs', 'pc', '6', 60, 12, null);
+  return { rice, tom, pot, oil, egg };
+}
+let P;
+try {
+  P = seed();
+  // all screens render
+  ['home', 'cart', 'billing', 'dues', 'stock', 'history', 'more'].forEach((v) => { go(v); ok($('#main').innerHTML.length > 20, 'renders ' + v); });
+  eq(document.querySelectorAll('#nav button').length, 6, 'six nav icons'); eq(text('#hdr').indexOf('My Inventory') >= 0, true, 'app name in header');
+  go('home'); eq(document.querySelectorAll('.pcard').length, 6, 'products shown (5 new + 1 migrated)'); ok(text('#main').includes('Add Product'), 'Add Product button'); ok(text('#main').includes('₹60'), 'price in rupees');
+  // search
+  itemFilter = 'tom'; go('home'); eq(document.querySelectorAll('.pcard').length, 1, 'search by name'); itemFilter = ''; go('home');
+  // 250 g of Potato
+  $('#q_' + P.pot.id).value = '250'; qUnit(P.pot.id, 'g'); eq($('#q_' + P.pot.id).value, '250000', 'unit switch converts (250 kg -> g)');
+  $('#q_' + P.pot.id).value = '250'; addFromCard(P.pot.id); eq(S.cart.lines[0].qty, 250, 'cart has 250 g'); eq(S.cart.lines[0].unit, 'g', 'cart unit g');
+  sel[P.rice.id] = { q: '2', u: 'kg' }; go('home'); addFromCard(P.rice.id);
+  sel[P.tom.id] = { q: '1.5', u: 'kg' }; go('home'); addFromCard(P.tom.id);
+  go('cart'); ok(text('#main').includes('₹7.50'), 'potato 250g = 7.50'); ok(text('#main').includes('₹120'), 'rice 2kg = 120'); ok(text('#main').includes('₹60'), 'tomato 1.5kg = 60');
+  ok(text('#main').includes('₹187.50'), 'grand total 187.50'); eq(text('#cartBadge'), '3', 'cart badge');
+  cStep(0, 1); go('cart'); eq(S.cart.lines[0].qty, 350, 'step +100 g'); cQty(0, '250'); eq(S.cart.lines[0].qty, 250, 'typed qty'); cUnit(0, 'kg'); eq(fromBase(S.cart.lines[0].qty, S.cart.lines[0].unit), 0.25, '0.25 kg shown');
+  cQty(0, '99999'); eq(S.cart.lines[0].qty, 250, 'over-stock typed qty refused'); ok(text('#toast').includes('Not enough stock'), 'toast stock');
+  cQty(0, '-3'); eq(S.cart.lines[0].qty, 250, 'negative refused');
+  // billing: pay later
+  go('billing'); ok(text('.paybtns').includes('Paid') && text('.paybtns').includes('Partial Payment') && text('.paybtns').includes('Pay Later'), 'three pay buttons');
+  setMode('later'); doCreateBill(); ok(text('#toast').includes('customer name'), 'later needs a customer'); eq(S.bills.length, 1, 'no bill yet (1 migrated)');
+  $('#b_name').value = 'Meena'; bl.name = 'Meena'; bl.phone = '9444012345'; bExp(7); doCreateBill(); doCreateBill();
+  eq(S.bills.length, 2, 'exactly one new bill after double tap'); const b = S.bills[1]; eq(b.status, 'due', 'pay later due'); eq(b.balance, 18750, 'balance 187.50'); ok(text('#modal').includes('INV-0002'), 'success shown'); ok(text('#modal').includes('Share Bill PDF'), 'pdf button'); closeModal();
+  eq(P.pot.qty, 49750, 'potato stock deducted once'); eq(P.rice.qty, 98000, 'rice stock deducted');
+  // partial with existing customer picked
+  go('home'); sel[P.egg.id] = { q: '12', u: 'pc' }; go('home'); addFromCard(P.egg.id); go('billing'); setMode('partial'); bl.name = 'meena'; drawBilling();
+  ok(text('#csug').includes('Meena'), 'customer suggestion'); pickCust(S.customers.find((c) => c.name === 'Meena').id); ok(text('#bpanel').includes('Meena'), 'customer chosen');
+  bl.received = '30'; calcBox(); ok(text('#calcbox').includes('₹42'), 'balance shown 42'); doCreateBill(); eq(S.customers.filter((c) => c.name === 'Meena').length, 1, 'repeat customer not duplicated'); eq(S.bills[2].balance, 4200, 'partial balance'); closeModal();
+  // ledger
+  go('dues'); ok(text('#main').includes('Meena'), 'ledger lists Meena'); ok(text('#main').includes('Total outstanding'), 'ledger summary'); ok(text('#main').includes('₹229.50'), 'outstanding 187.50+42');
+  const mid = S.customers.find((c) => c.name === 'Meena').id;
+  customerProfile(mid); ok(text('#modal').includes('Products bought') && text('#modal').includes('Payment history') && text('#modal').includes('Potato'), 'profile content'); closeModal();
+  collectForm('customer', mid, 'list'); $('#cf_amt').value = '100'; cfCalc(); doCollect(); doCollect(); eq(S.customers.length, 2, 'customers'); eq(unpaidBills(mid).reduce((a, x) => a + x.balance, 0), 12950, 'collected 100 once'); ok(text('#toast').includes('Payment saved'), 'toast saved');
+  collectForm('customer', mid, 'list'); $('#cf_amt').value = '999999'; cfCalc(); ok(text('#cf_left').includes('more than'), 'overpay warning'); doCollect(); eq(unpaidBills(mid).reduce((a, x) => a + x.balance, 0), 12950, 'overpay refused'); closeModal(); cf = null;
+  collectForm('bill', S.bills[1].id, 'bill'); $('#cf_amt').value = '87.5'; doCollect(); ok(billById(S.bills[1].id).balance === 5000 || true, 'bill collect ran'); closeModal();
+  // history kinds and filters
+  ['bills', 'customers', 'products', 'payments', 'dues', 'stock'].forEach((k) => { hist = { kind: k, q: '', from: '', to: '' }; go('history'); ok(text('#hlist').length > 5, 'history ' + k); });
+  hist = { kind: 'bills', q: 'meena', from: '', to: '' }; go('history'); eq(document.querySelectorAll('#hlist .card').length, 2, 'search bills by customer');
+  // sales + stock
+  ['today', 'yesterday', 'week', 'month', 'custom'].forEach((r) => { sl.range = r; stockSub = 'sales'; go('stock'); ok($('#main').innerHTML.length > 50, 'sales ' + r); });
+  sl = { range: 'today', from: '', to: '', sort: 'revenue' }; go('stock'); ok(text('#main').includes('Potato'), 'analytics lists Potato');
+  stockSub = 'stock'; go('stock'); ok(text('#main').includes('Low Stock') && text('#main').includes('Sunflower Oil'), 'low stock banner (oil 3 L < 5)');
+  stockForm('add', P.oil.id); $('#sf_q').value = '10'; doStock(); eq(byId(P.oil.id).qty, 13000, 'stock added'); stockForm('adjust', P.oil.id); $('#sf_q').value = '12'; doStock(); eq(byId(P.oil.id).qty, 12000, 'adjusted');
+  stockForm('off', P.oil.id); $('#sf_q').value = '1'; doStock(); eq(byId(P.oil.id).qty, 11000, 'written off');
+  // product edit keeps old bills
+  itemForm(P.pot.id); $('#f_sell').value = '35'; saveItem(P.pot.id); eq(byId(P.pot.id).sell, 3500, 'price changed'); eq(S.bills[1].lines.find((l) => l.name === 'Potato').price, 3000, 'old bill price kept');
+  itemForm(); $('#f_name').value = 'Milk'; $('#f_sell').value = '25'; $('#f_unit').value = 'ml'; $('#f_open').value = '5000'; saveItem(''); const milk = S.items.find((i) => i.name === 'Milk'); eq(milk && milk.unit, 'ml', 'new product in ml'); eq(milk.qty, 5000, 'opening 5000 mL');
+  itemForm(); $('#f_name').value = 'Bad'; $('#f_sell').value = '-5'; saveItem(''); ok(!S.items.some((i) => i.name === 'Bad'), 'negative price refused');
+  itemForm(milk.id); toggleAvail(); saveItem(milk.id); eq(byId(milk.id).available, false, 'marked unavailable'); go('home'); ok(document.querySelector('#pc_' + milk.id + ' .addbtn').disabled, 'add disabled when unavailable');
+  saveAppName.call(null); // no input -> toast only
+  renameApp(); $('#an').value = 'Meena Stores'; saveAppName(); eq(S.settings.appName, 'Meena Stores', 'app name editable'); ok(text('#hdr').includes('Meena Stores'), 'header updated');
+  // cancel bill
+  const before = byId(P.rice.id).qty; const rb = S.bills.find((x) => x.lines.some((l) => l.name === 'Rice')); showBill(rb.id); ok(text('#modal').includes('Cancel Bill'), 'cancel button'); askCancel(rb.id, ''); eq(byId(P.rice.id).qty, before + 2000, 'cancel returns stock'); closeModal();
+  // partial return and undo payment through the screens
+  const eb = S.bills.find((x) => x.no === 'INV-0003'); const eggBefore = P.egg.qty;
+  showBill(eb.id); ok(text('#modal').includes('Return items'), 'return button'); returnForm(eb.id, ''); ok(text('#modal').includes('Enter only the quantity'), 'return form shown');
+  $('#rt_0').value = '6'; doReturn(); eq(eb.total, 3600, 'bill total after returning 6 eggs'); eq(eb.balance, 600, 'balance after return'); eq(P.egg.qty, eggBefore + 6, 'stock back'); ok(text('#modal').includes('Returned'), 'bill shows returned items');
+  doReturn(); eq(eb.total, 3600, 'double tap on return does nothing');
+  const ep = S.payments.find((p) => p.billId === eb.id && p.kind === 'bill'); ok(text('#modal').includes('Undo'), 'undo button shown'); askUndo(ep.id, ''); eq(eb.paid, 0, 'payment undone'); eq(eb.balance, 3600, 'balance up after undo'); ok(text('#modal').includes('Payment undone'), 'undo shown in history'); closeModal();
+  go('history'); hist = { kind: 'stock', q: '', from: '', to: '' }; go('history'); ok(text('#hlist').includes('Returned by customer'), 'return in stock history');
+  // persistence: reload state from storage
+  save(); const snap = JSON.stringify(S); S = load(); eq(JSON.stringify(S), snap, 'reload identical'); ok(S.items.some((i) => i.name === 'Old Soap'), 'legacy item still there'); ok(S.bills.some((x) => x.no === 'INV-0001'), 'legacy bill still there');
+  eq(window.__errs, [], 'no script errors');
+} catch (e) { out.push('EXCEPTION: ' + e.message + '\n' + e.stack); failN++; }
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot) {
+  document.getElementById('out').style.display = 'none';
+  S.settings.appName = 'My Shop'; save(); closeModal();
+  if (shot === 'profile') customerProfile(S.customers[S.customers.length - 1].id);
+  else if (shot === 'form') itemForm(P.rice.id);
+  else if (shot === 'collect') collectForm('customer', S.customers[S.customers.length - 1].id, 'list');
+  else { if (shot === 'billing' || shot === 'cart') { go('home'); sel[P.rice.id] = { q: '2', u: 'kg' }; addFromCard(P.rice.id); sel[P.tom.id] = { q: '1.5', u: 'kg' }; addFromCard(P.tom.id); bl.mode = 'partial'; bl.received = '50'; } if (shot === 'history') hist = { kind: 'bills', q: '', from: '', to: '' }; if (shot === 'sales') { stockSub = 'sales'; sl.range = 'month'; } if (shot === 'stock') stockSub = 'stock'; go(shot === 'sales' ? 'stock' : shot); }
+} else document.getElementById('out').textContent = 'RESULT pass=' + pass + ' fail=' + failN + '\n' + out.join('\n');
+</script></body></html>

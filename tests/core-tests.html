@@ -1,0 +1,190 @@
+﻿<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>core tests</title></head>
+<body><pre id="out">RUNNING</pre><script>window.onerror=function(m,s,l){document.getElementById("out").textContent="ERROR: "+m+" line "+l;};</script>
+<script>
+// Old (version 1) data, used to prove the upgrade keeps everything.
+localStorage.clear();
+localStorage.setItem('inv_v1', JSON.stringify({
+  items: [{ id: 'a1', name: 'Milk', barcode: '1001', buy: 40, sell: 55.5, qty: 20, low: 5, expiry: '2030-01-01' }, { id: 'a2', name: 'Bread', barcode: '', buy: 20, sell: 30, qty: 0, low: 3, expiry: '' }],
+  sales: [{ id: 's1', no: 'INV-0001', date: '2026-01-05', customer: 'Ravi', lines: [{ itemId: 'a1', name: 'Milk', qty: 2, price: 55.5, cost: 40 }], subtotal: 111, discount: 11, total: 100, given: 120, change: 20 }],
+  writeoffs: [{ id: 'w1', date: '2026-01-06', itemId: 'a1', name: 'Milk', qty: 1, cost: 40 }],
+  settings: { alertDays: 9, pinHash: 'abc', nextInv: 2, lang: 'ta', big: 2 }
+}));
+</script>
+<script src="../www/core.js"></script>
+<script>
+const out = []; let pass = 0, failN = 0;
+function ok(c, name) { if (c) pass++; else { failN++; out.push('FAIL: ' + name); } }
+function eq(a, b, name) { ok(JSON.stringify(a) === JSON.stringify(b), name + ' (got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b) + ')'); }
+function reset() { localStorage.clear(); S = emptyData(); PH = {}; clock = () => new Date(); }
+function prod(name, unit, sellRs, openingQty, extra) { const r = saveProduct(Object.assign({ name, unit, sell: toPaise(sellRs), buy: 0, opening: openingQty }, extra || {})); if (!r.ok) throw new Error(JSON.stringify(r)); return r.item; }
+try {
+  /* 0. migration of old data */
+  ok(S.ver === 2, 'migrated to v2');
+  eq(S.items.length, 2, 'items kept'); eq(S.items[0].sell, 5550, 'sell converted to paise'); eq(S.items[0].buy, 4000, 'buy to paise'); eq(S.items[0].qty, 20, 'qty kept'); eq(S.items[0].unit, 'pc', 'legacy unit pc');
+  eq(S.bills.length, 1, 'sale kept as bill'); eq(S.bills[0].total, 10000, 'bill total'); eq(S.bills[0].status, 'paid', 'bill paid'); eq(S.bills[0].no, 'INV-0001', 'bill no kept'); eq(S.bills[0].customerName, 'Ravi', 'customer name kept');
+  eq(S.bills[0].discount, 1100, 'discount kept'); eq(S.bills[0].given, 12000, 'given kept'); eq(S.payments[0].amount, 10000, 'payment created');
+  eq(S.customers.length, 1, 'customer created from sale name');
+  eq(S.movements.filter((m) => m.type === 'writeoff')[0].loss, 4000, 'writeoff loss kept'); eq(S.settings.alertDays, 9, 'settings kept'); eq(S.settings.pinHash, 'abc', 'pin kept'); eq(S.settings.nextInv, 2, 'nextInv kept');
+  ok(!!localStorage.getItem('inv_v1_backup_before_v2'), 'backup of old data written'); eq(JSON.parse(localStorage.getItem('inv_v1_backup_before_v2')).items[0].sell, 55.5, 'backup is the untouched old data');
+  save(); S = load(); eq(S.bills.length, 1, 'reload after upgrade keeps bills'); eq(S.items.length, 2, 'reload keeps items');
+  ok(JSON.parse(localStorage.getItem('inv_v1_backup_before_v2')).ver === undefined, 'backup not overwritten by upgraded data');
+  eq(analytics(rangeFor('all'), 'qty')[0].revenue, 10000, 'analytics on migrated data');
+
+  /* 1. units and money */
+  reset();
+  const rice = prod('Rice', 'kg', '60', 100), tom = prod('Tomato', 'kg', '40', 50), pot = prod('Potato', 'kg', '30', 50);
+  eq(rice.qty, 100000, 'opening stock 100 kg = 100000 g');
+  eq(lineAmt(6000, toBase(2, 'kg'), 'kg'), 12000, 'rice 2kg');
+  eq(lineAmt(4000, toBase(1.5, 'kg'), 'kg'), 6000, 'tomato 1.5kg');
+  eq(lineAmt(3000, toBase(500, 'g'), 'kg'), 1500, 'potato 500g of Rs30/kg');
+  eq(lineAmt(3000, toBase(250, 'g'), 'kg'), 750, '250 g of Rs30/kg = Rs7.50');
+  eq(toBase(0.35, 'kg'), 350, 'no float noise');
+  eq(money(19500), '\u20B9195', 'money whole'); eq(money(750), '\u20B97.50', 'money paise'); eq(money(123456789), '\u20B912,34,567.89', 'indian grouping');
+  eq(toPaise('19.99'), 1999, 'toPaise'); eq(toPaise('0.1') + toPaise('0.2'), 30, 'no 0.30000000004'); ok(isNaN(toPaise('abc')), 'bad price is NaN');
+  eq(fmtQty(1500, 'kg'), '1.5 kg', 'fmtQty kg'); eq(fmtQty(250, 'kg'), '250 g', 'fmtQty g'); eq(fmtQty(2500, 'l'), '2.5 L', 'fmtQty L');
+
+  /* 2. cart with several products, example from the brief */
+  ok(cartAdd(rice.id, toBase(2, 'kg'), 'kg').ok, 'add rice'); ok(cartAdd(tom.id, toBase(1.5, 'kg'), 'kg').ok, 'add tomato'); ok(cartAdd(pot.id, toBase(500, 'g'), 'g').ok, 'add potato');
+  eq(cartSummary({}).total, 19500, 'grand total Rs195');
+  ok(cartAdd(rice.id, toBase(1, 'kg'), 'kg').ok && S.cart.lines.length === 3, 'adding same product merges'); eq(S.cart.lines[0].qty, 3000, 'merged qty');
+  ok(!cartAdd(rice.id, toBase(500, 'kg'), 'kg').ok, 'cannot add more than stock');
+  ok(!cartAdd(rice.id, -1, 'kg').ok, 'negative qty refused'); ok(!cartAdd(rice.id, 0, 'kg').ok, 'zero qty refused');
+  cartSetQty(0, 2000); eq(cartSummary({}).total, 19500, 'back to 195');
+  eq(cartSummary({ type: 'pct', value: '10' }).total, 17550, '10% discount'); eq(cartSummary({ type: 'amt', value: '50' }).total, 14500, 'Rs50 discount'); eq(cartSummary({ type: 'amt', value: '99999' }).total, 0, 'discount capped');
+
+  /* 3. paid bill: stock, timestamps */
+  const token1 = S.cart.token;
+  const t1 = new Date('2026-03-01T10:00:00'); clock = () => t1;
+  let r = createBill({ mode: 'paid', disc: {}, given: 20000 });
+  ok(r.ok, 'paid bill ok ' + JSON.stringify(r)); const b1 = r.bill;
+  eq(b1.status, 'paid', 'status paid'); eq(b1.paid, 19500, 'paid amount'); eq(b1.balance, 0, 'no balance'); eq(b1.change, 500, 'change'); eq(b1.createdAt, t1.toISOString(), 'created timestamp');
+  eq(byId(rice.id).qty, 98000, 'rice stock deducted'); eq(byId(pot.id).qty, 49500, 'potato 500g deducted');
+  eq(S.cart.lines.length, 0, 'cart cleared'); ok(b1.no === 'INV-0001', 'bill number');
+  /* duplicate billing: same token again does nothing */
+  cartAdd(rice.id, 1000, 'kg'); S.cart.token = token1;
+  r = createBill({ mode: 'paid', disc: {} }); ok(r.ok && r.dup, 'duplicate token returns existing'); eq(S.bills.length, 1, 'no second bill'); eq(byId(rice.id).qty, 98000, 'no second stock deduction');
+  cartClear();
+
+  /* 4. 250 g of a per-kg product */
+  cartAdd(pot.id, toBase(250, 'g'), 'g'); eq(cartSummary({}).total, 750, '250g potato = 7.50');
+  r = createBill({ mode: 'paid', disc: {} }); eq(byId(pot.id).qty, 49250, '250 g deducted'); eq(r.bill.lines[0].qty, 250, 'line qty in grams'); eq(r.bill.lines[0].total, 750, 'line total'); eq(r.bill.no, 'INV-0002', 'second number');
+
+  /* 5. partial payment */
+  const t2 = new Date('2026-03-02T09:30:00'); clock = () => t2;
+  cartAdd(rice.id, toBase(5, 'kg'), 'kg'); // Rs300
+  ok(!createBill({ mode: 'partial', received: 10000, disc: {} }).ok, 'partial needs a customer');
+  ok(!createBill({ mode: 'partial', name: 'Asha', received: 30000, disc: {} }).ok, 'partial must be less than total');
+  ok(!createBill({ mode: 'partial', name: 'Asha', received: 0, disc: {} }).ok, 'partial must be > 0');
+  eq(S.bills.length, 2, 'failed attempts create nothing'); eq(byId(rice.id).qty, 98000, 'failed attempts keep stock');
+  r = createBill({ mode: 'partial', name: 'Asha', phone: '98765 43210', received: 10000, expected: '2026-03-10', disc: {} });
+  ok(r.ok, 'partial ok'); const b3 = r.bill; eq(b3.status, 'partial', 'status partial'); eq(b3.paid, 10000, 'paid 100'); eq(b3.balance, 20000, 'balance 200'); eq(b3.expected, '2026-03-10', 'expected date');
+  const asha = custById(b3.customerId); eq(asha.phone, '9876543210', 'phone digits');
+
+  /* 6. pay later, repeat customer links to same profile */
+  const t3 = new Date('2026-03-03T18:00:00'); clock = () => t3;
+  cartAdd(tom.id, toBase(2, 'kg'), 'kg');
+  r = createBill({ mode: 'later', name: 'asha', disc: {}, expected: '2026-03-05' });
+  ok(r.ok, 'pay later ok'); const b4 = r.bill; eq(b4.status, 'due', 'status due'); eq(b4.paid, 0, 'nothing paid'); eq(b4.balance, 8000, 'full balance'); eq(S.payments.filter((p) => p.billId === b4.id).length, 0, 'no payment record');
+  eq(b4.customerId, asha.id, 'same customer by name'); eq(S.customers.filter((c) => c.name.toLowerCase() === 'asha').length, 1, 'no duplicate customer');
+  cartAdd(tom.id, 1000, 'kg'); r = createBill({ mode: 'later', phone: '+91 98765-43210', disc: {} }); eq(r.bill.customerId, asha.id, 'same customer by phone'); const b5 = r.bill; eq(b5.balance, 4000, 'bill5 balance');
+  ok(!(() => { cartAdd(tom.id, 1000, 'kg'); return createBill({ mode: 'later', disc: {} }).ok; })(), 'pay later without any customer refused'); cartClear();
+  const st = customerStats(asha.id);
+  eq(st.count, 3, 'asha 3 purchases'); eq(st.billed, 30000 + 8000 + 4000, 'billed'); eq(st.paid, 10000, 'paid'); eq(st.outstanding, 32000, 'outstanding'); eq(st.expected, '2026-03-05', 'earliest expected'); eq(st.last, t3.toISOString(), 'last purchase');
+  eq(dueSummary().outstanding, 32000, 'ledger total'); eq(dueSummary().customers, 1, 'ledger customers');
+
+  /* 7. several payments on one bill, original date untouched */
+  const t4 = new Date('2026-03-08T11:00:00'); clock = () => t4;
+  const created = b3.createdAt;
+  r = collectPayment(b3.id, 5000, 'tok-a'); ok(r.ok, 'pay 1'); eq(b3.balance, 15000, 'balance after 50'); eq(b3.status, 'partial', 'still partial');
+  r = collectPayment(b3.id, 5000, 'tok-a'); ok(r.dup, 'same token = duplicate ignored'); eq(b3.paid, 15000, 'not paid twice');
+  ok(!collectPayment(b3.id, 99999999, 'tok-b').ok, 'overpay refused'); ok(!collectPayment(b3.id, -5, 'tok-c').ok, 'negative refused'); ok(!collectPayment(b3.id, 0, 'tok-d').ok, 'zero refused'); ok(!collectPayment(b3.id, 10.5, 'tok-e').ok, 'fractional paise refused');
+  r = collectPayment(b3.id, 15000, 'tok-f'); ok(r.ok, 'pay rest'); eq(b3.status, 'paid', 'auto paid at zero'); eq(b3.balance, 0, 'zero'); eq(b3.createdAt, created, 'purchase time not overwritten');
+  eq(billPayments(b3).length, 3, '3 payment records'); eq(billPayments(b3)[1].at, t4.toISOString(), 'payment has its own time'); ok(!collectPayment(b3.id, 100, 'tok-g').ok, 'paid bill refuses more');
+  /* customer level collection goes to the oldest bill first */
+  clock = () => new Date('2026-03-09T10:00:00');
+  r = collectForCustomer(asha.id, 9000, 'cust-1'); ok(r.ok, 'customer collect'); eq(r.payments.length, 2, 'spread over two bills'); eq(b4.status, 'paid', 'oldest bill cleared first'); eq(b5.balance, 3000, 'rest on next');
+  ok(collectForCustomer(asha.id, 9000, 'cust-1').dup, 'customer collect duplicate ignored'); eq(b5.balance, 3000, 'unchanged by duplicate');
+  ok(!collectForCustomer(asha.id, 999999, 'cust-2').ok, 'cannot collect more than owed');
+  eq(dueSummary().outstanding, 3000, 'ledger after collection'); eq(dueSummary().collected, 5000 + 15000 + 9000, 'collected total uses due payments only');
+
+  /* 8. price change keeps old bills */
+  const before = JSON.stringify(S.bills[0]);
+  saveProduct({ name: 'Rice (basmati)', unit: 'kg', sell: 9000, buy: 5000, low: 10, available: true }, rice.id);
+  eq(byId(rice.id).sell, 9000, 'new price saved'); eq(JSON.stringify(S.bills[0]), before, 'old bill unchanged'); eq(S.bills[0].lines[0].price, 6000, 'old line price kept'); eq(S.bills[0].lines[0].name, 'Rice', 'old line name kept');
+  ok(byId(rice.id).priceUpdatedAt === new Date('2026-03-09T10:00:00').toISOString(), 'price update time recorded'); eq(byId(rice.id).priceHistory.length, 2, 'price history');
+  ok(!saveProduct({ name: '', unit: 'kg', sell: 100 }).ok, 'name required'); ok(!saveProduct({ name: 'x', unit: 'kg', sell: -1 }).ok, 'negative price refused'); ok(!saveProduct({ name: 'x', unit: 'kg', sell: NaN }).ok, 'NaN price refused'); ok(!saveProduct({ name: 'x', unit: 'zz', sell: 1 }).ok, 'bad unit refused');
+  ok(!saveProduct({ name: 'Rice', unit: 'l', sell: 100 }, rice.id).ok, 'unit family change blocked with stock');
+
+  /* 9. stock: opening 100 kg + 20 added - 35 sold = 85 */
+  reset(); const dal = prod('Dal', 'kg', '100', 100);
+  eq(addStock(dal.id, toBase(20, 'kg'), 'delivery', 'st-1').ok, true, 'restock'); ok(addStock(dal.id, toBase(20, 'kg'), 'delivery', 'st-1').dup, 'restock duplicate ignored'); eq(byId(dal.id).qty, 120000, 'only added once');
+  cartAdd(dal.id, toBase(35, 'kg'), 'kg'); const sale = createBill({ mode: 'paid', disc: {} }); eq(byId(dal.id).qty, 85000, 'available 85 kg'); eq(fmtQty(byId(dal.id).qty, 'kg'), '85 kg', 'shown as 85 kg');
+  eq(S.movements.filter((m) => m.itemId === dal.id).map((m) => m.type).join(), 'opening,restock,sale', 'movement history');
+  eq(S.movements[S.movements.length - 1].balance, 85000, 'balance recorded');
+  ok(!adjustStock(dal.id, -5, 'x').ok, 'negative adjust refused'); ok(adjustStock(dal.id, toBase(80, 'kg'), 'count').ok, 'adjust'); eq(byId(dal.id).qty, 80000, 'adjusted'); ok(!adjustStock(dal.id, 80000, 'x').ok, 'no-change adjust refused');
+  ok(!writeOff(dal.id, 999999999).ok, 'cannot write off more than stock'); saveProduct({ name: 'Dal', unit: 'kg', sell: 10000, buy: 6000, low: 5 }, dal.id); ok(writeOff(dal.id, 2000).ok, 'write off 2kg'); eq(S.movements[S.movements.length - 1].loss, 12000, 'loss at cost'); eq(salesTotals(rangeFor('all')).loss, 12000, 'loss in totals');
+  saveProduct({ name: 'Dal', unit: 'kg', sell: 10000, buy: 6000, low: 100 }, dal.id); ok(stockAlerts().low.some((i) => i.id === dal.id), 'low stock flagged');
+
+  /* 10. cancel a bill: stock back once, money reversed once */
+  const q0 = byId(dal.id).qty;
+  r = cancelBill(sale.bill.id, 'customer returned'); ok(r.ok, 'cancel'); eq(byId(dal.id).qty, q0 + 35000, 'stock restored'); eq(sale.bill.status, 'cancelled', 'status cancelled'); ok(!!sale.bill.cancelledAt, 'cancel time');
+  ok(!cancelBill(sale.bill.id).ok, 'second cancel refused'); eq(byId(dal.id).qty, q0 + 35000, 'stock not restored twice'); eq(sale.bill.paid, 0, 'net paid zero'); eq(dashboard().collected, 0, 'collected nets to zero'); eq(dashboard().sales, 0, 'cancelled bill not in sales');
+  eq(S.payments.filter((p) => p.kind === 'refund').length, 1, 'one refund record'); ok(!collectPayment(sale.bill.id, 100, 'zz').ok, 'cannot collect on cancelled bill');
+  cartAdd(dal.id, 1000, 'kg'); const lb = createBill({ mode: 'later', name: 'Sam', disc: {} }); eq(dueSummary().outstanding, 10000, 'due before cancel'); cancelBill(lb.bill.id); eq(dueSummary().outstanding, 0, 'cancelled due removed from ledger');
+
+  /* 11. analytics and filters */
+  reset(); const a = prod('Apple', 'kg', '100', 100), o = prod('Oil', 'l', '200', 100), e = prod('Egg', 'pc', '6', 1000);
+  const days = ['2026-03-02T10:00:00', '2026-03-03T10:00:00', '2026-03-04T10:00:00'];
+  [[a, 3, 'kg'], [o, 1, 'l'], [e, 12, 'pc']].forEach(([it, q, u], i) => { clock = () => new Date(days[i]); cartAdd(it.id, toBase(q, u), u); createBill({ mode: 'paid', disc: {} }); });
+  clock = () => new Date('2026-03-04T10:30:00'); cartAdd(e.id, 6, 'pc'); createBill({ mode: 'paid', disc: {} });
+  clock = () => new Date('2026-03-04T15:00:00');
+  const all = analytics(rangeFor('all'), 'qty'); eq(all.length, 3, 'three products sold');
+  eq(analytics(rangeFor('all'), 'times')[0].name, 'Egg', 'most purchased by times'); eq(analytics(rangeFor('all'), 'times')[0].times, 2, 'egg bought 2 times'); eq(analytics(rangeFor('all'), 'qty')[0].name, 'Apple', 'top by quantity (3000 g)');
+  eq(analytics(rangeFor('all'), 'revenue')[0].name, 'Apple', 'top by revenue (Rs300 vs 200)'); eq(analytics(rangeFor('all'), 'revenue')[0].revenue, 30000, 'apple revenue');
+  eq(analytics(rangeFor('today'), 'qty').map((r) => r.name).join(), 'Egg', 'today'); eq(analytics(rangeFor('yesterday'), 'qty').map((r) => r.name).join(), 'Oil', 'yesterday');
+  eq(analytics(rangeFor('week'), 'qty').length, 3, 'this week (Mon 2 Mar..Wed 4 Mar)'); eq(analytics(rangeFor('month'), 'qty').length, 3, 'this month'); eq(analytics(rangeFor('custom', '2026-03-03', '2026-03-03'), 'qty').map((r) => r.name).join(), 'Oil', 'custom day');
+  eq(salesTotals(rangeFor('all')).total, 30000 + 20000 + 7200 + 3600, 'sales total'); eq(rangeFor('week')[0], '2026-03-02', 'week starts Monday');
+  /* csv */
+  const csv = salesCsv(rangeFor('all')); ok(csv.split('\r\n').length === 6, 'csv rows (header + 4 lines + trailing)'); ok(csv.indexOf('300.00') > 0, 'csv amounts in rupees');
+  saveProduct({ name: 'Tea, "special"', unit: 'pc', sell: 100, low: 1, opening: 5 }); eq(csvCell('a,"b"'), '"a,""b"""', 'csv escaping');
+
+  /* 11b. partial returns and undoing a payment */
+  reset(); clock = () => new Date('2026-04-01T10:00:00');
+  const rc = prod('Rice', 'kg', '60', 100), eg = prod('Egg', 'pc', '10', 100);
+  cartAdd(rc.id, 2000, 'kg'); cartAdd(eg.id, 10, 'pc'); const rb1 = createBill({ mode: 'paid', disc: {} }).bill; eq(rb1.total, 22000, 'bill 220');
+  let rr = returnItems(rb1.id, [{ itemId: rc.id, qty: 1000 }], 'rt1'); ok(rr.ok, 'return ok');
+  eq(rb1.total, 16000, 'total drops by returned value'); eq(rr.refunded, 6000, 'paid excess refunded'); eq(rb1.paid, 16000, 'paid net of refund'); eq(rb1.balance, 0, 'no balance'); eq(rb1.status, 'paid', 'still paid'); eq(rc.qty, 99000, 'stock back to 99 kg'); eq(rb1.lines[0].returned, 1000, 'line remembers return');
+  ok(returnItems(rb1.id, [{ itemId: rc.id, qty: 1000 }], 'rt1').dup, 'same return token ignored'); eq(rc.qty, 99000, 'no second stock increase'); eq(rb1.total, 16000, 'total unchanged by duplicate');
+  ok(!returnItems(rb1.id, [{ itemId: rc.id, qty: 5000 }], 'rt2').ok, 'cannot return more than bought'); ok(!returnItems(rb1.id, [], 'rt3').ok, 'empty return refused'); ok(!returnItems(rb1.id, [{ itemId: rc.id, qty: -1 }], 'rt4').ok, 'negative return refused'); ok(!returnItems(rb1.id, [{ itemId: rc.id, qty: 1500 }], 'rt4b').ok, 'only 1 kg left to return');
+  const ra = analytics(rangeFor('all'), 'qty').find((r) => r.name === 'Rice'); eq(ra.qty, 1000, 'analytics uses net quantity'); eq(ra.revenue, 6000, 'analytics uses net revenue'); eq(salesTotals(rangeFor('all')).total, 16000, 'sales total is net'); eq(dashboard().collected, 16000, 'collected is net of refund');
+  eq(S.movements[S.movements.length - 1].type, 'return', 'stock movement recorded');
+  cartAdd(eg.id, 20, 'pc'); const lb2 = createBill({ mode: 'later', name: 'Kumar', disc: {} }).bill; rr = returnItems(lb2.id, [{ itemId: eg.id, qty: 5 }], 'rt5');
+  eq(lb2.total, 15000, 'unpaid bill total drops'); eq(lb2.balance, 15000, 'balance drops'); eq(rr.refunded, 0, 'nothing to refund on unpaid'); eq(lb2.status, 'due', 'still due');
+  cartAdd(rc.id, 1000, 'kg'); cartAdd(eg.id, 4, 'pc'); const pb = createBill({ mode: 'partial', name: 'Lata', received: 8000, disc: {} }).bill; eq(pb.total, 10000, 'partial bill'); rr = returnItems(pb.id, [{ itemId: eg.id, qty: 4 }], 'rt6');
+  eq(pb.total, 6000, 'partial: total'); eq(rr.refunded, 2000, 'partial: only the excess is refunded'); eq(pb.balance, 0, 'partial: cleared'); eq(pb.status, 'paid', 'partial becomes paid');
+  cartAdd(rc.id, 2000, 'kg'); const db = createBill({ mode: 'paid', disc: { type: 'pct', value: '10' } }).bill; eq(db.total, 10800, 'discount bill'); rr = returnItems(db.id, [{ itemId: rc.id, qty: 1000 }], 'rt7'); eq(db.total, 5400, 'discount share kept on return'); eq(rr.refunded, 5400, 'refund with discount');
+  cartAdd(eg.id, 10, 'pc'); const ab = createBill({ mode: 'paid', disc: {} }).bill; const eq0 = eg.qty; rr = returnItems(ab.id, [{ itemId: eg.id, qty: 10 }], 'rt8');
+  eq(ab.status, 'cancelled', 'returning everything cancels the bill'); eq(rr.refunded, 10000, 'full refund'); eq(eg.qty, eq0 + 10, 'stock back'); ok(!cancelBill(ab.id).ok, 'cannot cancel again'); ok(!returnItems(ab.id, [{ itemId: eg.id, qty: 1 }], 'rt9').ok, 'no return on cancelled');
+  cartAdd(rc.id, 3000, 'kg'); const cb = createBill({ mode: 'paid', disc: {} }).bill; const cq0 = rc.qty; returnItems(cb.id, [{ itemId: rc.id, qty: 1000 }], 'rt10'); eq(rc.qty, cq0 + 1000, 'stock up after return'); cancelBill(cb.id); eq(rc.qty, cq0 + 3000, 'cancel only restores what is left (no double count)'); eq(cb.paid, 0, 'refunded net'); eq(cb.status, 'cancelled', 'cancelled');
+  cartAdd(eg.id, 20, 'pc'); const ub = createBill({ mode: 'later', name: 'Uma', disc: {} }).bill; collectPayment(ub.id, 5000, 'u1'); const upay = S.payments.find((p) => p.idemKey === 'u1'); eq(ub.balance, 15000, 'before undo');
+  eq(dueSummary().collected, 5000, 'collected before undo'); const ur = reversePayment(upay.id); ok(ur.ok, 'undo ok'); eq(ub.balance, 20000, 'balance back up'); eq(ub.status, 'due', 'status back to due'); ok(upay.reversed, 'original marked undone'); eq(dueSummary().collected, 0, 'collected excludes undone');
+  ok(!reversePayment(upay.id).ok, 'cannot undo twice'); const rev = S.payments.find((p) => p.kind === 'reversal'); ok(!reversePayment(rev.id).ok, 'cannot undo the undo record'); eq(billPayments(ub).length, 2, 'both records stay in history');
+  ok(collectPayment(ub.id, 5000, 'u2').ok, 'can collect again'); eq(ub.balance, 15000, 'balance after re-collect');
+  cartAdd(rc.id, 2000, 'kg'); const xb = createBill({ mode: 'paid', disc: {} }).bill; returnItems(xb.id, [{ itemId: rc.id, qty: 1000 }], 'rt11'); const xpay = S.payments.find((p) => p.billId === xb.id && p.kind === 'bill'); ok(!reversePayment(xpay.id).ok, 'cannot undo payment that was partly refunded');
+  ok(!reversePayment(S.payments.find((p) => p.billId === ab.id && p.kind === 'bill').id).ok, 'cannot undo payment on cancelled bill');
+  cartAdd(eg.id, 1, 'pc'); const sb = createBill({ mode: 'paid', disc: {} }).bill; ok(reversePayment(S.payments.find((p) => p.billId === sb.id && p.kind === 'bill').id).ok, 'undo a billing payment'); eq(sb.status, 'due', 'bill unpaid after undo');
+  const csv2 = salesCsv(rangeFor('all')); ok(csv2.indexOf('Returned Qty') > 0, 'csv has returned column');
+  const ps = customerStats(custById(pb.customerId).id); eq(ps.billed, 6000, 'customer billed is net of returns');
+
+  /* 12. persistence: save, reload, same data */
+  save(); const snap = JSON.stringify(S); S = load(); eq(JSON.stringify(S), snap, 'data identical after reload');
+  const bk = parseBackup(exportData()); eq(bk.data.bills.length, S.bills.length, 'backup round trip');
+  const old = parseBackup(JSON.stringify({ items: [{ id: 'x', name: 'Z', buy: 1, sell: 2, qty: 3 }], sales: [] })); eq(old.data.items[0].sell, 200, 'old backup restores via upgrade');
+  let threw = false; try { parseBackup('{"foo":1}'); } catch (e2) { threw = true; } ok(threw, 'junk backup refused');
+  ok(S.audit.length > 5, 'audit trail exists');
+  /* ids unique */
+  const ids = S.bills.map((b) => b.id).concat(S.payments.map((p) => p.id), S.movements.map((m) => m.id)); eq(new Set(ids).size, ids.length, 'unique ids');
+} catch (e) { out.push('EXCEPTION: ' + e.message + '\n' + e.stack); failN++; }
+document.getElementById('out').textContent = 'RESULT pass=' + pass + ' fail=' + failN + '\n' + out.join('\n');
+</script></body></html>
